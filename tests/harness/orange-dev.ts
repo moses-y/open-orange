@@ -7,7 +7,16 @@ import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+import { timeoutReport } from "./host-report.js";
+
 export const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
+
+/**
+ * How long a harness waits for a process it started to become ready. A start ends at the process's
+ * ready signal or at its exit, whichever comes first, so this only catches a start that hangs. CI
+ * hosts run several jobs at once, and a start can take many times longer there than on an idle host.
+ */
+export const startupSafetyTimeoutMs = 120_000;
 const cliEntrypoint = join(repositoryRoot, "src", "bin.ts");
 
 type SocketListener = (...parameters: unknown[]) => void;
@@ -227,7 +236,7 @@ export async function runOrange(
 		child.once("exit", (code) => resolveExit(code));
 	});
 	try {
-		const code = await withDeadline(exited, `orange ${args.join(" ")}`, options.deadlineMs ?? 60_000);
+		const code = await withDeadline(exited, `orange ${args.join(" ")}`, options.deadlineMs ?? 60_000, output);
 		return { code, output: output() };
 	} finally {
 		// A command that misses its deadline would otherwise keep the test process alive.
@@ -284,8 +293,8 @@ export async function startOrangeDev(
 		for (const waiter of outputWaiters) waiter();
 	});
 	const timeout = setTimeout(() => {
-		readiness.reject(new Error(`orange dev readiness timed out:\n${output()}`));
-	}, 60_000);
+		readiness.reject(new Error(`orange dev readiness timed out after ${startupSafetyTimeoutMs}ms\n${timeoutReport(output())}`));
+	}, startupSafetyTimeoutMs);
 	child.once("exit", (code, signal) => {
 		readiness.reject(
 			new Error(
@@ -512,10 +521,12 @@ function descendantPids(pid: number): number[] {
 	return children.flatMap((child) => [child, ...descendantPids(child)]);
 }
 
+/** Fails with `label` after `milliseconds`. `output` adds the last lines of a process's output to the error. */
 export async function withDeadline<T>(
 	promise: Promise<T>,
 	label: string,
 	milliseconds = 20_000,
+	output?: () => string,
 ): Promise<T> {
 	let timer: NodeJS.Timeout | undefined;
 	try {
@@ -523,7 +534,7 @@ export async function withDeadline<T>(
 			promise,
 			new Promise<never>((_, rejectDeadline) => {
 				timer = setTimeout(() => {
-					rejectDeadline(new Error(`${label} timed out after ${milliseconds}ms`));
+					rejectDeadline(new Error(`${label} timed out after ${milliseconds}ms\n${timeoutReport(output?.())}`));
 				}, milliseconds);
 			}),
 		]);
@@ -539,7 +550,7 @@ export async function withDeadline<T>(
 export async function waitFor(what: string, done: () => boolean | Promise<boolean>, milliseconds = 30_000): Promise<void> {
 	const deadline = Date.now() + milliseconds;
 	while (!(await done())) {
-		if (Date.now() > deadline) throw new Error(`Timed out after ${milliseconds}ms waiting for ${what}`);
+		if (Date.now() > deadline) throw new Error(`Timed out after ${milliseconds}ms waiting for ${what}\n${timeoutReport()}`);
 		await delay(50);
 	}
 }

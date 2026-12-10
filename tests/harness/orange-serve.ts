@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { freePort } from "./free-port.js";
-import { repositoryRoot, withDeadline } from "./orange-dev.js";
+import { timeoutReport } from "./host-report.js";
+import { repositoryRoot, startupSafetyTimeoutMs, withDeadline } from "./orange-dev.js";
 
 // The Engine binary that the pinned RivetKit spawns for `orange dev`. It is a
 // RivetKit dependency, not a root one, so it resolves from RivetKit's package.
@@ -124,7 +125,7 @@ async function startEngineOnce(
 	// The Engine answers before its storage partition is placed, so readiness is an API
 	// call that reads storage. Nothing signals it, so the test polls.
 	const ready = async (): Promise<boolean> => {
-		const deadline = Date.now() + 60_000;
+		const deadline = Date.now() + startupSafetyTimeoutMs;
 		for (;;) {
 			if (child.exitCode !== null || child.signalCode !== null) return false;
 			const response = await fetch(`http://127.0.0.1:${guardPort}/actors/names?namespace=default`, {
@@ -134,7 +135,7 @@ async function startEngineOnce(
 			if (Date.now() > deadline) {
 				const failure = report();
 				await stop();
-				assert.fail(`rivet-engine never became ready:\n${failure}`);
+				assert.fail(`rivet-engine never became ready in ${startupSafetyTimeoutMs}ms\n${timeoutReport(failure)}`);
 			}
 			await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
 		}
@@ -157,6 +158,32 @@ async function startEngineOnce(
 	return {
 		engine: { endpoint: `http://default:${token}@127.0.0.1:${guardPort}`, guardPort, kill, report, restart, stop },
 	};
+}
+
+export interface EngineNamespace {
+	name: string;
+	/** The endpoint with this namespace and the admin token, for clients on this host. */
+	endpoint: string;
+}
+
+let namespaceCount = 0;
+
+/**
+ * Creates a Rivet namespace on `engine`. Tests that share one Engine each use a namespace of their
+ * own, so no test sees another's objects, runners, or cron jobs, as each OpenOrange deployment runs
+ * in a namespace of its own.
+ */
+export async function createNamespace(engine: StandaloneEngine): Promise<EngineNamespace> {
+	namespaceCount += 1;
+	const name = `test-${namespaceCount}`;
+	const { password: token } = new URL(engine.endpoint);
+	const response = await fetch(`http://127.0.0.1:${engine.guardPort}/namespaces`, {
+		body: JSON.stringify({ name }),
+		headers: { authorization: `Bearer ${decodeURIComponent(token)}`, "content-type": "application/json" },
+		method: "POST",
+	});
+	assert.equal(response.status, 200, `creating namespace ${name}: ${await response.text()}`);
+	return { endpoint: `http://${name}:${token}@127.0.0.1:${engine.guardPort}`, name };
 }
 
 export interface RunningServe {
@@ -199,6 +226,12 @@ export async function startServe(
 		});
 		serve.child.once("exit", () => rejectReady(new Error(`orange serve exited:\n${serve.output()}`)));
 	});
-	await withDeadline(ready, "orange serve readiness", 60_000);
+	try {
+		await withDeadline(ready, "orange serve readiness", startupSafetyTimeoutMs, serve.output);
+	} catch (error) {
+		// A serve that hangs at startup would otherwise keep the test process alive.
+		if (serve.child.exitCode === null && serve.child.signalCode === null) serve.child.kill("SIGKILL");
+		throw error;
+	}
 	return serve;
 }
